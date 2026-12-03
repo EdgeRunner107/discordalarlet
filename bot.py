@@ -3,13 +3,14 @@
 Render build: pip install 'discord.py>=2.4,<3' 'supabase>=2,<3' tzdata
 Render start: python -u bot.py
 Environment: DISCORD_BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY (server-only secret or service_role)
-Run only one instance against this database; the v2 RPCs must already be installed.
+Run only one instance; install the continuous-30-minute SQL migration before deployment.
 """
 
 import asyncio
 import logging
 import os
 import threading
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -17,10 +18,12 @@ from zoneinfo import ZoneInfo
 import discord
 from supabase import AsyncClient, acreate_client
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 KST = ZoneInfo("Asia/Seoul")
 MIN_SECONDS = 3600
+QUALIFY_SECONDS = 1800
+CHECKPOINT_SECONDS = 600
 TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
@@ -48,6 +51,9 @@ connection_generation = 0
 # These let a snapshot reconcile a move whose event is still waiting for the lock.
 observed_states = {}
 snapshot_times = {}
+qualification_due = {}
+scheduler_wakeup = asyncio.Event()
+pending_voice_events = deque()
 
 
 def api():
@@ -78,21 +84,27 @@ async def setup_database():
         "p_user_id": None,
     })
     await rpc("discord_categories_v2", {"p_guild_id": 0})
-    await rpc("discord_recent_sessions_v2", {"p_guild_id": 0})
-    await rpc("discord_today_progress_v2", {"p_guild_id": 0, "p_user_id": 0})
+    await rpc("discord_recent_sessions_v3", {"p_guild_id": 0})
+    progress = await rpc("discord_today_progress_v3", {"p_guild_id": 0, "p_user_id": 0})
+    if not progress or not {"recognized_ms", "qualified_30m", "rule_active", "effective_day"} <= progress[0].keys():
+        raise RuntimeError("The continuous-30-minute attendance migration is not ready")
     log.info("Supabase API connected; tables and stats RPC ready")
 
 
 class AttendanceBot(commands.Bot):
+    checkpoint_task: asyncio.Task | None = None
+
     async def setup_hook(self):
         await setup_database()
         synced = await self.tree.sync()
         log.info("Slash commands synced: %s", len(synced))
-        if not checkpoint_sessions.is_running():
-            checkpoint_sessions.start()
+        if self.checkpoint_task is None or self.checkpoint_task.done():
+            self.checkpoint_task = asyncio.create_task(checkpoint_worker(), name="attendance-checkpoints")
 
     async def close(self):
-        checkpoint_sessions.cancel()
+        if self.checkpoint_task is not None:
+            self.checkpoint_task.cancel()
+            await asyncio.gather(self.checkpoint_task, return_exceptions=True)
         await super().close()
 
 
@@ -147,49 +159,86 @@ def tracking_ready():
     return gateway_connected and bot.is_ready() and initialized.is_set()
 
 
+async def refresh_deadline(guild_id):
+    rows = await rpc("discord_recent_sessions_v3", {"p_guild_id": guild_id})
+    now = datetime.now(KST)
+    deadlines = []
+    for row in rows:
+        started = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00"))
+        effective = date.fromisoformat(row["effective_day"])
+        day = max(now.date(), effective)
+        if row["rule_active"] and row["today_qualified_30m"]:
+            day = now.date() + timedelta(days=1)
+        midnight = datetime.combine(day, datetime.min.time(), tzinfo=KST)
+        deadlines.append(max(started, midnight) + timedelta(seconds=QUALIFY_SECONDS))
+    if deadlines:
+        qualification_due[guild_id] = min(deadlines)
+    else:
+        qualification_due.pop(guild_id, None)
+    scheduler_wakeup.set()
+
+
 @bot.event
 async def on_voice_state_update(member, before, after):
     if member.bot or before.channel == after.channel:
         return
-    now = datetime.now(KST)
-    generation = connection_generation
+    if not tracking_ready():
+        return
+    next_state = ({"user_id": member.id, "channel_id": after.channel.id,
+                   "category_id": after.channel.category_id} if after.channel else None)
+    # Enqueue before waiting for the lock. A snapshot must not hide a quick
+    # leave/rejoin to the SAME channel: it breaks the continuous-30-minute proof.
+    pending_voice_events.append((connection_generation, datetime.now(KST), member.guild.id,
+                                 member.id, getattr(before.channel, "id", None), next_state))
     async with session_lock:
-        if generation != connection_generation or not tracking_ready():
+        if not tracking_ready():
             return
-        if now <= snapshot_times.get(member.guild.id, datetime.min.replace(tzinfo=KST)):
-            return  # A newer snapshot has already incorporated this event.
-        states = observed_states.setdefault(member.guild.id, {})
-        known = states.get(member.id)
-        next_state = ({"user_id": member.id, "channel_id": after.channel.id,
-                       "category_id": after.channel.category_id} if after.channel else None)
-        if known == next_state:
-            return
-        if (known["channel_id"] if known else None) != getattr(before.channel, "id", None):
-            return  # Stale event; the next live snapshot reconciles current state.
         try:
-            await voice_transition(member.guild.id, member.id,
-                                   getattr(before.channel, "id", None), next_state, now)
-            if next_state:
-                states[member.id] = next_state
-            else:
-                states.pop(member.id, None)
+            await flush_voice_events_locked()
         except Exception:
             initialized.clear()  # Reset from live state before any further credit.
+            scheduler_wakeup.set()
+
+
+async def flush_voice_events_locked():
+    while pending_voice_events and tracking_ready():
+        changed = set()
+        while pending_voice_events and tracking_ready():
+            generation, at, guild_id, user_id, before_channel, after = pending_voice_events.popleft()
+            if generation != connection_generation or at <= snapshot_times.get(
+                    guild_id, datetime.min.replace(tzinfo=KST)):
+                continue
+            states = observed_states.setdefault(guild_id, {})
+            known = states.get(user_id)
+            if known == after or (known["channel_id"] if known else None) != before_channel:
+                continue
+            await voice_transition(guild_id, user_id, before_channel, after, at)
+            if after:
+                states[user_id] = after
+            else:
+                states.pop(user_id, None)
+            changed.add(guild_id)
+        for guild_id in changed:
+            await refresh_deadline(guild_id)
 
 
 async def configure_category(interaction, category, add):
     async with session_lock:
         if not tracking_ready() or interaction.guild.unavailable:
             return None
-        at = datetime.now(KST)
-        sessions = snapshot(interaction.guild)
         try:
+            await flush_voice_events_locked()
+            if not tracking_ready():
+                return None
+            at = datetime.now(KST)
+            sessions = snapshot(interaction.guild)
             await reconcile_snapshot(interaction.guild_id, sessions, at)
             result = await rpc("discord_configure_category_v2", {
                 "p_guild_id": interaction.guild_id, "p_category_id": category.id,
                 "p_at": at.isoformat(), "p_sessions": sessions, "p_add": add,
             })
             remember_snapshot(interaction.guild_id, sessions, at)
+            await refresh_deadline(interaction.guild_id)
             return result
         except Exception:
             initialized.clear()
@@ -263,20 +312,31 @@ async def mystats(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     today = datetime.now(KST)
     count, seconds = await get_stats(interaction.guild_id, interaction.user.id, today.year, today.month)
-    rows = await rpc("discord_today_progress_v2", {
+    rows = await rpc("discord_today_progress_v3", {
         "p_guild_id": interaction.guild_id, "p_user_id": interaction.user.id,
     })
-    progress = rows[0] if rows else {"tracked_ms": 0, "attended": False}
+    if not rows:
+        raise RuntimeError("Attendance rule metadata is missing")
+    progress = rows[0]
     tracked_ms = int(progress["tracked_ms"])
+    recognized_ms = int(progress["recognized_ms"])
     attended = progress["attended"]
-    # Only persisted daily progress determines attendance and the remaining time.
-    remaining_ms = 0 if attended else max(0, MIN_SECONDS * 1000 - tracked_ms)
+    # Both values come from saved DB progress; never infer recognition in Python.
+    if not progress["rule_active"]:
+        condition = f"기존 규칙 적용 중 · 새 규칙은 {progress['effective_day']} 00:00부터 (한국시간)"
+    elif progress["qualified_30m"]:
+        remaining_ms = 0 if attended else max(0, MIN_SECONDS * 1000 - recognized_ms)
+        condition = ("연속 30분 조건 충족\n출석까지 남은 시간: "
+                     f"{format_duration_ms(remaining_ms + 999 if remaining_ms else 0)}")
+    else:
+        condition = "연속 30분 조건 대기"
     await interaction.followup.send(
         f"**{today.year}년 {today.month}월 내 이용 기록**\n"
         f"이용 횟수: {count}회\n총 이용 시간: {format_time(seconds)}\n"
-        f"오늘 DB에 저장된 인정 시간: {format_duration_ms(tracked_ms)}\n"
+        f"오늘 실제 누적: {format_duration_ms(tracked_ms)}\n"
+        f"오늘 인정 시간: {format_duration_ms(recognized_ms)}\n"
         f"오늘 출석: {'완료' if attended else '미완료'}\n"
-        f"출석까지 남은 시간: {format_duration_ms(remaining_ms + 999 if remaining_ms else 0)}",
+        f"{condition}\n※ DB에 저장된 시간 기준",
         ephemeral=True,
     )
 
@@ -305,9 +365,12 @@ def recent_pages(guild, rows, now):
         for index, row in enumerate(members):
             started_at = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00"))
             elapsed_ms = max(0, (now - started_at).total_seconds() * 1000)
+            qualification = ("충족" if row["today_qualified_30m"] else "대기") if row["rule_active"] else "적용 예정"
             line = (f"• {cached_name(guild, row['user_id'], member=True)} | "
                     f"세션 {format_duration_ms(elapsed_ms)} | "
-                    f"오늘 저장 {format_duration_ms(row['today_tracked_ms'])} | "
+                    f"오늘 실제 {format_duration_ms(row['today_tracked_ms'])} | "
+                    f"인정 {format_duration_ms(row['today_recognized_ms'])} | "
+                    f"연속 30분 {qualification} | "
                     f"출석 {'완료' if row['today_attended'] else '미완료'}")
             prefix = [heading] if index == 0 else []
             # Count UTF-16 code units too (e.g. emoji), leaving room below 4096.
@@ -332,7 +395,7 @@ def recent_pages(guild, rows, now):
 async def recentlist(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
-        rows = await rpc("discord_recent_sessions_v2", {"p_guild_id": interaction.guild_id})
+        rows = await rpc("discord_recent_sessions_v3", {"p_guild_id": interaction.guild_id})
     except Exception:
         await interaction.followup.send("DB 조회 오류로 현재 추적 현황을 불러오지 못했습니다.", ephemeral=True)
         return
@@ -436,6 +499,7 @@ async def restore_sessions_locked(generation):
         sessions = snapshot(guild)
         total += int(await sync_sessions(guild.id, sessions, at, reset=True))
         remember_snapshot(guild.id, sessions, at)
+        await refresh_deadline(guild.id)
     if generation == connection_generation and gateway_connected and bot.is_ready():
         initialized.set()
         log.info("Voice sessions initialized guilds=%s active=%s", len(bot.guilds), total)
@@ -447,6 +511,9 @@ async def restore_connection():
     connection_generation += 1
     generation = connection_generation
     initialized.clear()
+    qualification_due.clear()
+    pending_voice_events.clear()
+    scheduler_wakeup.set()
     try:
         async with session_lock:
             await restore_sessions_locked(generation)
@@ -454,7 +521,6 @@ async def restore_connection():
         log.error("Session initialization failed; periodic retry pending error=%s", type(error).__name__)
 
 
-@tasks.loop(minutes=10)
 async def checkpoint_sessions():
     try:
         async with session_lock:
@@ -464,6 +530,7 @@ async def checkpoint_sessions():
             if not initialized.is_set():
                 await restore_sessions_locked(generation)
                 return
+            await flush_voice_events_locked()
             for guild in bot.guilds:
                 if generation != connection_generation or not tracking_ready():
                     return
@@ -475,9 +542,35 @@ async def checkpoint_sessions():
                 await reconcile_snapshot(guild.id, sessions, at)
                 await sync_sessions(guild.id, sessions, at)
                 remember_snapshot(guild.id, sessions, at)
+                await refresh_deadline(guild.id)
     except Exception as error:
         initialized.clear()
+        qualification_due.clear()
         log.error("Periodic checkpoint failed; retry pending error=%s", type(error).__name__)
+
+
+async def checkpoint_worker():
+    # One task for all guilds/users. Wake for the regular 10-minute save OR the
+    # earliest daily 30-minute threshold; voice events can move that deadline.
+    # Extra threshold saves do not postpone the regular checkpoint schedule.
+    next_periodic = datetime.now(KST) + timedelta(seconds=CHECKPOINT_SECONDS)
+    while not bot.is_closed():
+        scheduler_wakeup.clear()
+        now = datetime.now(KST)
+        deadlines = [next_periodic]
+        if gateway_connected and bot.is_ready():
+            if initialized.is_set():
+                deadlines.extend(qualification_due.values())
+            else:
+                deadlines.append(now + timedelta(seconds=30))
+        timeout = max(0, (min(deadlines) - now).total_seconds())
+        try:
+            await asyncio.wait_for(scheduler_wakeup.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            await checkpoint_sessions()
+            now = datetime.now(KST)
+            if now >= next_periodic:
+                next_periodic = now + timedelta(seconds=CHECKPOINT_SECONDS)
 
 
 @bot.event
@@ -492,6 +585,9 @@ async def on_disconnect():
     connection_generation += 1
     generation = connection_generation
     initialized.clear()
+    qualification_due.clear()
+    pending_voice_events.clear()
+    scheduler_wakeup.set()
     at = datetime.now(KST)
     log.warning("Discord Gateway disconnected")
     async with session_lock:
